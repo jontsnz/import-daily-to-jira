@@ -42,6 +42,14 @@ def read_source_data_from_file(source_file: str) -> list:
     #     logger.info(f"Job: {jobno} ==> {row[0]}")
     return data
 
+def parse_minutes(value) -> float:
+    """Parse a minutes cell, which may be an int ("27"), a decimal ("27.00") or blank
+    """
+    if isinstance(value, (int, float)):
+        return value
+    value = value.strip()
+    return float(value) if value else 0.0
+
 def consolidate_data(data: list) -> list:
     """ Consolidate the data by jobno
     """
@@ -65,7 +73,7 @@ def consolidate_data(data: list) -> list:
     for jobno, jobs in job_dict.items():
         new_row = [jobno]
         for i in range(1, len(data[0])):
-            new_row.append(sum([int(data[j][i]) for j in jobs]))
+            new_row.append(round(sum(parse_minutes(data[j][i]) for j in jobs)))
         consolidated_data.append(new_row)
 
     return consolidated_data
@@ -86,7 +94,7 @@ def build_daily_totals(data: list) -> list:
     daily_totals = [0] * len(data[0])
     for row in data[1:]:
         for i in range(1, len(row)):
-            daily_totals[i] += int(row[i])
+            daily_totals[i] += parse_minutes(row[i])
         
     # display the column headers
     total_mins = 0
@@ -110,7 +118,7 @@ def display_data(data: list) -> None:
         logger.info(f"{worklog_date}")
         for j in range(1, len(data)):
             row = data[j]
-            if int(row[i]) > 0:
+            if parse_minutes(row[i]) > 0:
                 # display padding row[0] to 20 space
                 job_no = row[0]
                 mins_worked = row[i]
@@ -133,7 +141,7 @@ def convert_data_to_work_logs(data: list) -> list:
             sys.exit(1)
         for j in range(1, len(data)):
             row = data[j]
-            if int(row[i]) > 0:
+            if parse_minutes(row[i]) > 0:
                 job_no = row[0]
                 mins_worked = row[i]
                 work_log = {
