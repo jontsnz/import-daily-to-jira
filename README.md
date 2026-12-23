@@ -61,6 +61,14 @@ After each import it shows the total hours to expect for the week, including any
 | TO DO | None of the export is in JIRA, or there is no export and no time in JIRA |
 | EMPTY | The export has nothing that can be imported |
 
+## Running the tests
+
+```bash
+python -m unittest
+```
+
+The tests use a fake JIRA, so nothing is read from or added to your real one.
+
 ## License
 
 This project is licensed under the terms of the MIT license.
