@@ -12,13 +12,17 @@ Alternatively you can store your JIRA credentials in a config file and use that:
 
 If no config file or JIRA credentials are specified, config.yaml in the current directory is used if present:
     $ python import_timesheet.py -s temp/Daily.csv --live_mode
+
+To see which weeks still need to be imported, and then import them one at a time (asks before each one):
+    $ python import_timesheet.py --check
 """
 
 import argparse
 import logging
 import csv
 import datetime
-from jira import JIRA
+from collections import defaultdict
+from jira import JIRA, JIRAError
 import sys
 import os
 import yaml
@@ -29,6 +33,9 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 DEFAULT_CONFIG_FILE = "config.yaml"
+DEFAULT_SOURCE_FOLDER = "temp"
+# How far --check looks back for a processed week before giving up
+MAX_LOOKBACK_WEEKS = 12
 
 def read_source_data_from_file(source_file: str) -> list:
     """Read the CSV file straight from Daily
@@ -227,8 +234,335 @@ def import_work_logs(work_logs: list, jira_url: str, username: str, token: str, 
     logger.info(f"Total hours worked: {total_hours_worked:.2f} hours")
     return
         
-def process(config_file: str, source_file: str, jira_url: str, username: str, token: str, live_mode: bool):
-    """Process the source file and create the JIRA import file
+def parse_header_date(value: str) -> datetime.date:
+    """Parse a column header date, in DD/MM/YYYY or YYYY-MM-DD format
+    """
+    return datetime.datetime.strptime(value, '%d/%m/%Y' if '/' in value else '%Y-%m-%d').date()
+
+
+def load_source_days(source: str) -> tuple:
+    """Load the exported entries from every CSV file in a folder, or alongside a given file
+
+    Returns the file to start from (the given file, or the newest in the folder), its first
+    and last dates, and a dictionary of date -> {jobno: minutes} covering all of the files.
+    """
+    if not os.path.exists(source):
+        logger.error(f"Source {source} does not exist")
+        sys.exit(1)
+    folder = source if os.path.isdir(source) else os.path.dirname(source)
+    paths = [os.path.join(folder, name) for name in sorted(os.listdir(folder or '.')) if name.lower().endswith('.csv')]
+
+    exports = []
+    for path in paths:
+        try:
+            data = consolidate_data(read_source_data_from_file(path))
+            dates = [parse_header_date(value) for value in data[0][1:]]
+            exports.append((max(dates), min(dates), path, dates, data[1:]))
+        except (ValueError, IndexError) as e:
+            logger.warning(f"Skipping {path}, as it is not a readable Daily export: {e}")
+    candidates = [export for export in exports if os.path.isdir(source) or export[2] == source]
+    if not candidates:
+        logger.error(f"No Daily exports found in {source}")
+        sys.exit(1)
+
+    # If files overlap, the one with the latest dates wins
+    exports.sort(key=lambda export: export[:3])
+    days = {}
+    for _, _, _, dates, rows in exports:
+        for i, date in enumerate(dates, start=1):
+            days[date] = {row[0]: row[i] for row in rows if row[i] > 0}
+    last_date, first_date, path = max(candidates, key=lambda export: export[:3])[:3]
+    return path, first_date, last_date, days
+
+
+def get_worklog_date(started: str) -> datetime.date:
+    """Get the date a JIRA work log is for
+    """
+    started_date = datetime.datetime.strptime(started, '%Y-%m-%dT%H:%M:%S.%f%z')
+    # This script logs time at midnight UTC, which JIRA returns in the user's own timezone
+    utc_date = started_date.astimezone(datetime.timezone.utc)
+    return utc_date.date() if utc_date.time() == datetime.time(0) else started_date.date()
+
+
+def get_jira_week(jira: JIRA, account_id: str, monday: datetime.date) -> dict:
+    """Get the minutes the user has logged in JIRA in a week, as {(issue key, date): minutes}
+    """
+    # Search a day either side to allow for timezones. The exact dates are checked below
+    start = monday - datetime.timedelta(days=1)
+    end = monday + datetime.timedelta(days=7)
+    params = {
+        "jql": f'worklogAuthor = currentUser() AND worklogDate >= "{start}" AND worklogDate <= "{end}"',
+        "fields": "key",
+        "maxResults": 100,
+    }
+    issue_keys = []
+    while True:
+        # Called directly as search_issues() uses an endpoint that JIRA Cloud has removed
+        page = jira._get_json("search/jql", params=params)
+        issue_keys += [issue["key"] for issue in page["issues"]]
+        if not page.get("nextPageToken"):
+            break
+        params["nextPageToken"] = page["nextPageToken"]
+
+    midnight = datetime.datetime.combine(start, datetime.time(0), datetime.timezone.utc)
+    after = int(midnight.timestamp() * 1000)
+    before = int((midnight + datetime.timedelta(days=9)).timestamp() * 1000)
+    minutes = defaultdict(float)
+    for key in issue_keys:
+        start_at = 0
+        while True:
+            page = jira._get_json(f"issue/{key}/worklog", params={
+                "startedAfter": after, "startedBefore": before, "startAt": start_at, "maxResults": 1000})
+            for worklog in page["worklogs"]:
+                date = get_worklog_date(worklog["started"])
+                if (worklog.get("author", {}).get("accountId") == account_id
+                        and monday <= date < monday + datetime.timedelta(days=7)):
+                    minutes[key, date] += worklog["timeSpentSeconds"] / 60
+            start_at += len(page["worklogs"])
+            if not page["worklogs"] or start_at >= page["total"]:
+                break
+    return minutes
+
+
+def find_issue_key(jira: JIRA, jobno: str, cache: dict) -> str | None:
+    """Get the current key of an issue (it changes if the issue is moved), or None if it is not in JIRA
+    """
+    if jobno not in cache:
+        try:
+            cache[jobno] = jira.issue(jobno, fields="key").key
+        except JIRAError as e:
+            if e.status_code != 404:
+                raise
+            cache[jobno] = None
+    return cache[jobno]
+
+
+def check_week(jira: JIRA, account_id: str, monday: datetime.date, days: dict, cache: dict) -> dict:
+    """Compare a week's exported entries with the time logged in JIRA
+    """
+    logged = get_jira_week(jira, account_id, monday)
+    dates = [monday + datetime.timedelta(days=i) for i in range(7)]
+    has_file = any(date in days for date in dates)
+    entries = [(jobno, date, mins) for date in dates for jobno, mins in days.get(date, {}).items()]
+
+    found = missing = 0
+    importable = []
+    manual = []
+    for jobno, date, mins in entries:
+        key = jobno if (jobno, date) in logged else find_issue_key(jira, jobno, cache)
+        if key is None:
+            manual.append((jobno, date, mins))
+            continue
+        importable.append((key, date, mins))
+        if logged.get((key, date), 0) >= mins:
+            found += 1
+        else:
+            missing += 1
+
+    if not has_file:
+        status, note = ("DONE", "no file, but JIRA has time") if logged else ("TO DO", "no file")
+    elif found + missing == 0:
+        status, note = "EMPTY", "nothing to import"
+    elif missing == 0:
+        status, note = "DONE", ""
+    elif found == 0:
+        status, note = "TO DO", "JIRA only has other time" if logged else ""
+    else:
+        status, note = "PARTIAL", f"{missing} of {found + missing} entries missing or short"
+    if manual:
+        note += f"{', ' if note else ''}{len(manual)} with no JIRA issue"
+
+    return {
+        "monday": monday,
+        "status": status,
+        "note": note,
+        "has_file": has_file,
+        "importable": importable,
+        "manual": manual,
+        "file_hours": sum(mins for _, _, mins in entries) / 60,
+        "jira_hours": sum(logged.values()) / 60,
+    }
+
+
+def format_range(first: datetime.date, last: datetime.date) -> str:
+    return f"{first:%d %b} - {last:%d %b %Y}"
+
+
+def format_week(monday: datetime.date) -> str:
+    return format_range(monday, monday + datetime.timedelta(days=6))
+
+
+def preview_week(week: dict) -> None:
+    """Show what importing a week would add to JIRA, by day
+    """
+    by_day = defaultdict(list)
+    for key, date, mins in week["importable"]:
+        by_day[date].append((key, mins))
+    for date, entries in sorted(by_day.items()):
+        print(f"  {date:%a %d %b}  {sum(mins for _, mins in entries) / 60:>5.1f}h")
+        for key, mins in entries:
+            print(f"      {key:<14} {mins:>4} mins")
+    print_manual_entries(week["manual"])
+    hours = sum(mins for _, _, mins in week["importable"]) / 60
+    print(f"\n  Would add {len(week['importable'])} entries ({hours:.1f}h) to JIRA. Nothing has been added yet.")
+    if week["manual"]:
+        print(f"  The week should total {format_minutes(week['file_hours'] * 60)} once you have entered the others by hand.")
+    if week["jira_hours"]:
+        print(f"  Note: JIRA already has {week['jira_hours']:.1f}h of other time in this week.")
+
+
+def print_manual_entries(entries: list) -> None:
+    if entries:
+        print("\n  No JIRA issue, so enter by hand if needed:")
+        for jobno, date, mins in entries:
+            print(f"      {date:%a %d %b}  {jobno:<14} {mins:>4} mins")
+
+
+def ask(prompt: str, answers: str) -> str:
+    """Ask for one of the given single letter answers. Ctrl-C and end of input count as q
+    """
+    while True:
+        try:
+            answer = input(prompt).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return "q"
+        if answer in answers.split(","):
+            return answer
+
+
+def import_week(jira: JIRA, week: dict) -> None:
+    """Add a week's entries to JIRA, listing any that fail
+    """
+    entries = week["importable"]
+    added = 0
+    failed = []
+    try:
+        for key, date, mins in entries:
+            try:
+                jira.add_worklog(key, timeSpentSeconds=mins * 60,
+                                 started=datetime.datetime.combine(date, datetime.time(0)))
+                added += 1
+            except Exception as e:
+                failed.append((key, date, mins, getattr(e, "text", None) or e))
+            print(f"\r  Adding entries: {added + len(failed)}/{len(entries)}", end="", flush=True)
+    except KeyboardInterrupt:
+        print(f"\n  Interrupted after adding {added} of {len(entries)} entries. The one in progress may also have been added.")
+        print("  Add the rest by hand, as importing this week again would duplicate the ones already added.")
+        sys.exit(1)
+    print(f"\n  Added {added} of {len(entries)} entries.")
+    for key, date, mins, error in failed:
+        print(f"      FAILED {date:%a %d %b}  {key:<14} {mins:>4} mins: {error}")
+    if failed:
+        print("  Add the failed entries by hand, as importing this week again would duplicate the rest.")
+
+
+def format_minutes(minutes: float) -> str:
+    hours, mins = divmod(round(minutes), 60)
+    return f"{hours}h {mins:02}m"
+
+
+def confirm_week(week: dict) -> str:
+    """Show the total to expect for a week, then wait for the user to confirm it
+
+    Returns an empty string to move on, or q to quit.
+    """
+    by_day = defaultdict(float)
+    for _, date, mins in week["importable"] + week["manual"]:
+        by_day[date] += mins
+    print(f"\n  Expected total for {format_week(week['monday'])}: {format_minutes(sum(by_day.values()))}")
+    for date, mins in sorted(by_day.items()):
+        print(f"      {date:%a %d %b}  {format_minutes(mins):>7}")
+    if week["jira_hours"]:
+        print(f"  Plus {format_minutes(week['jira_hours'] * 60)} that was already in JIRA before this import.")
+    return ask("\nPress Enter once you have confirmed the total, to move on (q = quit) ", ",q")
+
+
+def import_ready_weeks(jira: JIRA, weeks: list) -> None:
+    """Lead the user through each week: a test run, a live run if they approve it, then a pause to confirm the total
+    """
+    count = "is 1 week" if len(weeks) == 1 else f"are {len(weeks)} weeks"
+    if ask(f"\nThere {count} ready to import. Press Enter to start (q = quit) ", ",q") == "q":
+        return
+
+    imported = 0
+    for i, week in enumerate(weeks, start=1):
+        name = format_week(week["monday"])
+        print(f"\n=== Week {i} of {len(weeks)}: {name} (test run) ===\n")
+        preview_week(week)
+        answer = ask(f"\nImport {name} into JIRA? (y = yes, s = skip, q = quit) ", "y,s,q")
+        if answer == "q":
+            break
+        if answer == "s":
+            continue
+        import_week(jira, week)
+        imported += 1
+        if confirm_week(week) == "q":
+            break
+
+    print(f"\nImported {imported} of {len(weeks)} weeks.")
+
+
+def check_weeks(source: str, jira_url: str, username: str, token: str) -> None:
+    """Show the last week processed in JIRA, and the weeks up to last week still to be processed
+
+    Then offer to import the weeks that are ready, if there is someone there to ask.
+    """
+    # Only show warnings, to keep the output to just the map
+    logger.setLevel(logging.WARNING)
+    path, first_date, last_date, days = load_source_days(source)
+
+    one_week = datetime.timedelta(days=7)
+    today = datetime.date.today()
+    last_week = today - datetime.timedelta(days=today.weekday()) - one_week
+    first_week = min(first_date - datetime.timedelta(days=first_date.weekday()), last_week)
+
+    jira = connect_to_jira(jira_url, username, token)
+    weeks = []
+    cache = {}
+    try:
+        account_id = jira.myself()["accountId"]
+        monday = first_week
+        while monday <= last_week:
+            weeks.append(check_week(jira, account_id, monday, days, cache))
+            monday += one_week
+        # Look back until there is a processed week
+        for _ in range(MAX_LOOKBACK_WEEKS):
+            if any(week["status"] == "DONE" for week in weeks):
+                break
+            weeks.insert(0, check_week(jira, account_id, weeks[0]["monday"] - one_week, days, cache))
+    except JIRAError as e:
+        logger.error(f"Unable to read time from JIRA: {e.status_code} {e.text}")
+        sys.exit(1)
+
+    print(f"\nStarting from: {path} ({format_range(first_date, last_date)})\n")
+    print(f"  {'Week':<22}  {'File':>6}  {'JIRA':>6}  Status")
+    for week in weeks:
+        file_hours = f"{week['file_hours']:.1f}h" if week["has_file"] else "-"
+        note = f"  ({week['note']})" if week["note"] else ""
+        print(f"  {format_week(week['monday']):<22}  {file_hours:>6}  {week['jira_hours']:>5.1f}h  {week['status']}{note}")
+
+    done = [week for week in weeks if week["status"] == "DONE"]
+    to_do = [week for week in weeks if week["status"] in ("TO DO", "PARTIAL")]
+    print(f"\nLast processed week: {format_week(done[-1]['monday']) if done else 'none found'}")
+    if to_do:
+        print("Still to process:")
+        for week in to_do:
+            if week["status"] == "PARTIAL":
+                action = "add the missing entries by hand, as importing again would duplicate the rest"
+            else:
+                action = "ready to import" if week["has_file"] else "export it from Daily first"
+            print(f"  {format_week(week['monday'])}: {action}")
+    else:
+        print("Still to process: nothing, you're up to date")
+
+    ready = [week for week in to_do if week["status"] == "TO DO" and week["has_file"]]
+    if ready and sys.stdin.isatty():
+        import_ready_weeks(jira, ready)
+
+
+def get_credentials(config_file: str | None, jira_url: str | None, username: str | None, token: str | None) -> tuple:
+    """Get the JIRA URL, login and API token from the config file or the command line
     """
     # Fall back to the default config file if no config file or credentials were specified
     if (config_file is None and jira_url is None and username is None and token is None
@@ -255,7 +589,20 @@ def process(config_file: str, source_file: str, jira_url: str, username: str, to
         url = jira_url
         login = username
         api_token = token
-        
+
+    return url, login, api_token
+
+
+def process(config_file: str | None, source_file: str | None, jira_url: str | None, username: str | None,
+            token: str | None, live_mode: bool, check: bool = False):
+    """Process the source file and create the JIRA import file
+    """
+    url, login, api_token = get_credentials(config_file, jira_url, username, token)
+
+    if check:
+        check_weeks(source_file or DEFAULT_SOURCE_FOLDER, url, login, api_token)
+        return
+
     data = read_source_data_from_file(source_file)
     consolidated_data = consolidate_data(data)
     # display_data(consolidated_data)
@@ -277,11 +624,15 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the command line parser. Keep the help to about 12 lines
     """
     ap = argparse.ArgumentParser(
-        usage="%(prog)s -s FILE [options]",
-        description="Import a Daily CSV export into JIRA. Previews only, unless --live_mode is set.",
+        usage="%(prog)s (-s FILE | --check) [options]",
+        add_help=False,
+        description="Import a Daily CSV export into JIRA. Nothing is added without your approval.",
         formatter_class=lambda prog: argparse.HelpFormatter(prog, max_help_position=32))
-    ap.add_argument("-s", "--source_file", metavar="FILE", required=True, help="CSV file exported from Daily (required)")
-    ap.add_argument("--live_mode", action=argparse.BooleanOptionalAction, default=False, help="add the work logs to JIRA")
+    ap.add_argument("-h", "--help", action="help", help=argparse.SUPPRESS)
+    ap.add_argument("-s", "--source_file", metavar="FILE", help="CSV file exported from Daily")
+    ap.add_argument("--check", action="store_true",
+                    help=f"import missing weeks (-s default: {DEFAULT_SOURCE_FOLDER})")
+    ap.add_argument("--live_mode", action=argparse.BooleanOptionalAction, default=False, help="import the -s file (otherwise only previews it)")
     ap.add_argument("-c", "--config_file", metavar="FILE", help=f"JIRA details file (default: {DEFAULT_CONFIG_FILE})")
     ap.add_argument("-j", "--jira_url", metavar="URL", help="JIRA URL (use -j, -u and -t instead of -c)")
     ap.add_argument("-u", "--username", metavar="USER", help="JIRA username")
@@ -296,7 +647,12 @@ def parse_opt():
     if len(sys.argv) == 1:
         ap.print_help()
         sys.exit(0)
-    return ap.parse_args()
+    opt = ap.parse_args()
+    if opt.check and opt.live_mode:
+        ap.error("--check cannot be used with --live_mode")
+    if not opt.check and opt.source_file is None:
+        ap.error("the following arguments are required: -s/--source_file (or use --check)")
+    return opt
 
 
 def main(opt):

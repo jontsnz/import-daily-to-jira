@@ -42,6 +42,25 @@ If you don't specify a config file or any JIRA credentials, `config.yaml` in the
 python import_timesheet.py -s DailyExportSample.csv
 ```
 
+### Checking for and importing missing weeks
+
+```bash
+python import_timesheet.py --check
+```
+
+This finds the newest export in the `temp` folder (use `-s` to give a different folder, or a file to start from), then compares each week up to last week with the time you have logged in JIRA. If the newest export hasn't been imported, it looks back up to 12 weeks for the last one that was.
+
+Press Enter after the summary, and it leads you through the weeks that are ready to import, oldest first. For each one it shows a test run, and asks before adding anything to JIRA: `y` imports the week and moves on to the next, `s` skips it and `q` quits.
+
+After each import it shows the total hours to expect for the week, including anything you need to enter by hand, and waits. Once you've finished those entries and confirmed the total in your timesheet tool, press Enter to move on to the next week.
+
+| Status | Meaning |
+| --- | --- |
+| DONE | Everything that can be imported is in JIRA. A week with no export counts as done if JIRA has any time for it |
+| PARTIAL | Some entries are missing, or have less time in JIRA than in the export |
+| TO DO | None of the export is in JIRA, or there is no export and no time in JIRA |
+| EMPTY | The export has nothing that can be imported |
+
 ## License
 
 This project is licensed under the terms of the MIT license.
