@@ -91,7 +91,7 @@ def build_jobno(desc: str) -> str:
 
 def build_daily_totals(data: list) -> list:
     # sum the mins for each day (column)
-    daily_totals = [0] * len(data[0])
+    daily_totals = [0.0] * len(data[0])
     for row in data[1:]:
         for i in range(1, len(row)):
             daily_totals[i] += parse_minutes(row[i])
