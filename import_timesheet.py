@@ -8,7 +8,10 @@ Usage:
     $ python import_timesheet.py  -j <jira_url> -u <jira_user> -t <jira_api_token> -s temp/Daily.csv --live_mode
 
 Alternatively you can store your JIRA credentials in a config file and use that:
-    $ python import_timesheet.py -c config.yaml -s temp/Daily.csv --live_mode
+    $ python import_timesheet.py -c myconfig.yaml -s temp/Daily.csv --live_mode
+
+If no config file or JIRA credentials are specified, config.yaml in the current directory is used if present:
+    $ python import_timesheet.py -s temp/Daily.csv --live_mode
 """
 
 import argparse
@@ -24,6 +27,8 @@ logging.basicConfig(
     format='%(asctime)s %(levelname)-8s %(message)s',
     level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+DEFAULT_CONFIG_FILE = "config.yaml"
 
 def read_source_data_from_file(source_file: str) -> list:
     """Read the CSV file straight from Daily
@@ -225,6 +230,12 @@ def import_work_logs(work_logs: list, jira_url: str, username: str, token: str, 
 def process(config_file: str, source_file: str, jira_url: str, username: str, token: str, live_mode: bool):
     """Process the source file and create the JIRA import file
     """
+    # Fall back to the default config file if no config file or credentials were specified
+    if (config_file is None and jira_url is None and username is None and token is None
+            and os.path.exists(DEFAULT_CONFIG_FILE)):
+        logger.info(f"Using default config file: {DEFAULT_CONFIG_FILE}")
+        config_file = DEFAULT_CONFIG_FILE
+
     if config_file is not None:
         if not os.path.exists(config_file):
             logger.error(f"Config file {config_file} does not exist")
@@ -262,16 +273,29 @@ def process(config_file: str, source_file: str, jira_url: str, username: str, to
     return
 
 
-def parse_opt():
-    """ Parse command line options """
+def build_parser() -> argparse.ArgumentParser:
+    """Build the command line parser. Keep the help to about 12 lines
+    """
+    ap = argparse.ArgumentParser(
+        usage="%(prog)s -s FILE [options]",
+        description="Import a Daily CSV export into JIRA. Previews only, unless --live_mode is set.",
+        formatter_class=lambda prog: argparse.HelpFormatter(prog, max_help_position=32))
+    ap.add_argument("-s", "--source_file", metavar="FILE", required=True, help="CSV file exported from Daily (required)")
+    ap.add_argument("--live_mode", action=argparse.BooleanOptionalAction, default=False, help="add the work logs to JIRA")
+    ap.add_argument("-c", "--config_file", metavar="FILE", help=f"JIRA details file (default: {DEFAULT_CONFIG_FILE})")
+    ap.add_argument("-j", "--jira_url", metavar="URL", help="JIRA URL (use -j, -u and -t instead of -c)")
+    ap.add_argument("-u", "--username", metavar="USER", help="JIRA username")
+    ap.add_argument("-t", "--token", metavar="TOKEN", help="JIRA API token")
+    return ap
 
-    ap = argparse.ArgumentParser()
-    ap.add_argument("-c", "--config_file", type=str, required=False, help="Config file containing JIRA details")
-    ap.add_argument("-j", "--jira_url", type=str, required=False, help="JIRA Url")
-    ap.add_argument("-u", "--username", type=str, required=False, help="JIRA username")
-    ap.add_argument("-t", "--token", type=str, required=False, help="JIRA API token")
-    ap.add_argument("-s", "--source_file", type=str, required=True, help="Source CSV file")
-    ap.add_argument("--live_mode", type=bool, action=argparse.BooleanOptionalAction, help="Update data?")
+
+def parse_opt():
+    """Parse command line options, showing the full help if none are given
+    """
+    ap = build_parser()
+    if len(sys.argv) == 1:
+        ap.print_help()
+        sys.exit(0)
     return ap.parse_args()
 
 

@@ -36,6 +36,12 @@ Alternatively, you can use a config file to store your JIRA credentials.
 python import_timesheet.py  -c myconfig.yaml -s DailyExportSample.csv
 ```
 
+If you don't specify a config file or any JIRA credentials, `config.yaml` in the current directory is used if it exists:
+
+```bash
+python import_timesheet.py -s DailyExportSample.csv
+```
+
 ## License
 
 This project is licensed under the terms of the MIT license.
